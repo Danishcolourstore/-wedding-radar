@@ -12,7 +12,8 @@ from pathlib import Path
 BASE=Path(__file__).parent
 DB=os.getenv('RADAR_DB',str(BASE/'radar.sqlite3'))
 SEARCH=os.getenv('SEARXNG_URL','http://localhost:8080').rstrip('/')
-PROVIDER=os.getenv('RADAR_SEARCH_PROVIDER','ddgs' if os.getenv('RENDER') else 'searxng')
+EXA_KEY=os.getenv('EXA_API_KEY','').strip()
+PROVIDER='exa' if EXA_KEY else os.getenv('RADAR_SEARCH_PROVIDER','ddgs' if os.getenv('RENDER') else 'searxng')
 NTFY=os.getenv('NTFY_URL','').rstrip('/')
 INTERVAL=max(900,int(os.getenv('SCAN_INTERVAL_SECONDS','86400')))
 MONTHS='January February March April May June July August September October November December'.split()
@@ -75,14 +76,23 @@ async def search(req):
     selected=list(dict.fromkeys(s for s in req.sources if s in SOURCES)); today=date.today(); end=end_date(today,req.months)
     place=req.city.split(',')[0].strip()
     queries=[(s,f'{place} wedding looking for photographer {SOURCES[s]}') for s in selected if s!='matrimony']
-    if 'reddit' in selected: queries.append(('reddit',f'site:reddit.com {place} wedding photography looking for photographer {end.year}'))
-    if 'web' in selected: queries.append(('web',f'{place} wedding photographer required {end.year}'))
-    reports=[{'source':'matrimony','status':'not integrated: authorised vendor access required','hits':0,'results_examined':0}] if 'matrimony' in selected else []; found={}; sem=asyncio.Semaphore(1)
+    if PROVIDER != 'exa' and 'reddit' in selected: queries.append(('reddit',f'site:reddit.com {place} wedding photography looking for photographer {end.year}'))
+    if PROVIDER != 'exa' and 'web' in selected: queries.append(('web',f'{place} wedding photographer required {end.year}'))
+    reports=[{'source':'matrimony','status':'not integrated: authorised vendor access required','hits':0,'results_examined':0}] if 'matrimony' in selected else []; found={}; sem=asyncio.Semaphore(2 if PROVIDER=='exa' else 1)
     async with httpx.AsyncClient(timeout=25,follow_redirects=False) as client:
         async def one(s,q):
             async with sem:
                 try:
-                    if PROVIDER == 'ddgs':
+                    if PROVIDER == 'exa':
+                        from datetime import timedelta
+                        domains={'reddit':['reddit.com'],'instagram':['instagram.com'],'facebook':['facebook.com'],'marketplaces':['wedmegood.com','weddingbazaar.com','weddingwire.in','venuelook.com']}
+                        payload={'query':f'Recent public request seeking a wedding photographer or videographer in {place} for an upcoming wedding before {end}. Customer enquiry, not vendor advertisement.', 'numResults':10,'startPublishedDate':(today-timedelta(days=90)).isoformat()+'T00:00:00Z','contents':{'highlights':True}}
+                        if s in domains: payload['includeDomains']=domains[s]
+                        r=await client.post('https://api.exa.ai/search',headers={'x-api-key':EXA_KEY},json=payload)
+                        r.raise_for_status(); data=r.json()
+                        rows=[{'title':x.get('title') or '', 'content':' '.join(x.get('highlights') or []) or (x.get('text') or '')[:5000],'url':x.get('url') or '', 'publishedDate':x.get('publishedDate')} for x in data.get('results',[])]
+                        print('Exa search:',s,len(rows),'results',flush=True)
+                    elif PROVIDER == 'ddgs':
                         from ddgs import DDGS
                         raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=8).text(q,region='in-en',max_results=20,backend='auto')),timeout=18)
                         rows=[{'title':x.get('title',''),'content':x.get('body',''),'url':x.get('href','')} for x in raw]
