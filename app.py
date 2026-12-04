@@ -44,15 +44,16 @@ def classify(row,city,months,today=None):
     today=today or date.today(); title=str(row.get('title','')); excerpt=str(row.get('content','')); txt=title+' '+excerpt
     url=str(row.get('url','')); u=urlsplit(url)
     if u.scheme not in ('http','https') or not u.hostname or u.username or u.password: return None
-    if not INTENT.search(txt) or PAST.search(txt): return None
+    if not re.search(r'\bwedding\b|\bmarriage\b|\bnikah\b',txt,re.I) or not re.search(r'photograph|videograph',txt,re.I) or not INTENT.search(txt) or PAST.search(txt): return None
     aliases={'bangalore':['bangalore','bengaluru'],'bengaluru':['bangalore','bengaluru'],'calicut':['calicut','kozhikode'],'kozhikode':['calicut','kozhikode'],'mumbai':['mumbai','bombay']}
     place=city.split(',')[0].strip().lower(); names=aliases.get(place,[place]);
     if not any(re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',txt,re.I) for n in names): return None
-    candidates=[v for v in event_dates(txt) if v[1]>=today and v[0]<=end_date(today,months)]
-    if not candidates: return None
+    all_dates=list(event_dates(txt))
+    candidates=[v for v in all_dates if v[1]>=today and v[0]<=end_date(today,months)]
+    if all_dates and not candidates: return None
     candidates.sort(key=lambda v:(v[1]-v[0]).days)
     clean=urlunsplit((u.scheme,u.netloc,u.path,'','')); key=hashlib.sha256(clean.encode()).hexdigest()[:24]
-    return {'id':key,'title':title[:300],'url':clean,'source':u.hostname,'city':city,'event_date_hint':candidates[0][2],'published':row.get('publishedDate') or None,'status':'Unverified search candidate','requirement':'Photography / videography enquiry signal','checked_at':datetime.now(timezone.utc).isoformat(),'evidence':'Date, location and service-intent terms found in search excerpt. Open source to verify context and availability.'}
+    return {'id':key,'title':title[:300],'url':clean,'source':u.hostname,'city':city,'event_date_hint':candidates[0][2] if candidates else 'Date not established','published':row.get('publishedDate') or None,'status':'Dated candidate' if candidates else 'Date verification required','requirement':'Photography / videography enquiry signal','checked_at':datetime.now(timezone.utc).isoformat(),'evidence':('Date hint, city and service-intent terms found in search excerpt.' if candidates else 'City and service-intent terms found; wedding date not established.')+' Open source to verify context, date and availability.'}
 
 class SearchRequest(BaseModel):
     city:str=Field(min_length=2,max_length=100)
@@ -65,7 +66,10 @@ class Update(BaseModel):
 async def search(req):
     if not re.fullmatch(r"[\w\s,.'’()\-]+",req.city): raise HTTPException(400,'Invalid city')
     selected=list(dict.fromkeys(s for s in req.sources if s in SOURCES)); today=date.today(); end=end_date(today,req.months)
-    queries=[(s,f'"{req.city.split(",")[0].strip()}" wedding ("looking for photographer" OR "photographer recommendations" OR "wedding photographer required") ({today.year} OR {end.year}) {SOURCES[s]}') for s in selected]
+    place=req.city.split(',')[0].strip()
+    queries=[(s,f'{place} wedding photographer recommendations {SOURCES[s]}') for s in selected]
+    if 'reddit' in selected: queries.append(('reddit',f'site:reddit.com {place} wedding photography looking for photographer {end.year}'))
+    if 'web' in selected: queries.append(('web',f'{place} wedding photographer required {end.year}'))
     reports=[]; found={}; sem=asyncio.Semaphore(3)
     async with httpx.AsyncClient(timeout=25,follow_redirects=False) as client:
         async def one(s,q):
@@ -73,7 +77,7 @@ async def search(req):
                 try:
                     if PROVIDER == 'ddgs':
                         from ddgs import DDGS
-                        raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=10).text(q,region='wt-wt',max_results=15,backend='auto')),timeout=25)
+                        raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=8).text(q,region='in-en',max_results=20,backend='auto')),timeout=18)
                         rows=[{'title':x.get('title',''),'content':x.get('body',''),'url':x.get('href','')} for x in raw]
                         data={}
                     else:
@@ -81,13 +85,18 @@ async def search(req):
                     hits=0
                     for row in rows:
                         lead=classify(row,req.city,req.months,today)
-                        if lead: found[lead['id']]=lead; hits+=1
+                        if lead:
+                            previous=found.get(lead['id'])
+                            if not previous or lead['status']=='Dated candidate': found[lead['id']]=lead
+                            hits+=1
                     reports.append({'source':s,'status':'partial' if data.get('unresponsive_engines') else 'searched','hits':hits,'results_examined':len(rows)})
-                except Exception as exc: reports.append({'source':s,'status':'unavailable','detail':type(exc).__name__})
+                except Exception as exc:
+                    reports.append({'source':s,'status':'unavailable','detail':type(exc).__name__,'results_examined':0,'hits':0})
+                    print('Search provider failure:',s,type(exc).__name__,flush=True)
         await asyncio.gather(*(one(s,q) for s,q in queries))
     with conn() as c:
         for item in found.values(): c.execute('INSERT INTO leads(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(item['id'],json.dumps(item)))
-    return {'leads':list(found.values()),'sources':reports,'window':{'from':str(today),'to':str(end)},'notice':'Search-index coverage only. No direct social or matrimonial database access. Results are candidates, not confirmed bookings.'}
+    return {'leads':sorted(found.values(),key=lambda x:x['status']!='Dated candidate'),'sources':reports,'window':{'from':str(today),'to':str(end)},'notice':'Search-index coverage only. No direct social or matrimonial database access. Results are candidates, not confirmed bookings.'}
 
 async def notify(msg):
     if not NTFY: return False
