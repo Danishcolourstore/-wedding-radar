@@ -1,5 +1,6 @@
 import os, re, sqlite3, asyncio, calendar, hashlib, json
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timezone, timedelta
+from collections import Counter
 from urllib.parse import urlsplit, urlunsplit
 from contextlib import asynccontextmanager
 import httpx
@@ -43,25 +44,66 @@ def event_dates(text):
             d=date(int(match[3]),next(i for i,x in enumerate(MONTHS,1) if x.lower().startswith(match[2].lower())),int(match[1])); yield d,d,match[0]
         except ValueError: pass
 
-def classify(row,city,months,today=None):
-    today=today or date.today(); title=str(row.get('title','')); excerpt=str(row.get('content','')); txt=title+' '+excerpt
-    url=str(row.get('url','')); u=urlsplit(url)
-    if u.scheme not in ('http','https') or not u.hostname or u.username or u.password: return None
-    if not re.search(r'\bwedding\b|\bmarriage\b|\bnikah\b',txt,re.I) or not re.search(r'photograph|videograph',txt,re.I) or not BUYER.search(txt) or VENDOR.search(txt) or PAST.search(txt): return None
-    aliases={'bangalore':['bangalore','bengaluru'],'bengaluru':['bangalore','bengaluru'],'calicut':['calicut','kozhikode'],'kozhikode':['calicut','kozhikode'],'mumbai':['mumbai','bombay']}
-    place=city.split(',')[0].strip().lower(); names=aliases.get(place,[place]);
-    if not any(re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',txt,re.I) for n in names): return None
-    all_dates=list(event_dates(txt))
+def assess(row,city,months,today=None):
+    today=today or date.today()
+    title=str(row.get('title') or '')[:500]
+    # Provider excerpts are evidence for review, not proof of current booking status.
+    excerpt=str(row.get('content') or '')[:7000]
+    txt=title+' '+excerpt
+    url=str(row.get('url') or '')
+    try: u=urlsplit(url); host=(u.hostname or '').lower()
+    except ValueError: return None,'invalid_url'
+    if u.scheme not in ('http','https') or not host or u.username or u.password: return None,'invalid_url'
+    def domain(d): return host==d or host.endswith('.'+d)
+    social=domain('reddit.com') or domain('facebook.com') or domain('instagram.com')
+    if domain('reddit.com') and '/comments/' not in u.path: return None,'not_original_post'
+    if domain('facebook.com') and not re.search(r'/posts/|/permalink/',u.path): return None,'not_original_post'
+    if domain('instagram.com') and not re.search(r'^/(p|reel)/',u.path): return None,'not_original_post'
+    if not re.search(r'\bwedding\b|\bmarriage\b|\bnikah\b',txt,re.I) or not re.search(r'photograph|videograph',txt,re.I): return None,'wrong_service'
+    aliases={'bangalore':['bangalore','bengaluru','bangaluru'],'bengaluru':['bangalore','bengaluru','bangaluru'],'calicut':['calicut','kozhikode'],'kozhikode':['calicut','kozhikode'],'mumbai':['mumbai','bombay'],'kochi':['kochi','cochin','ernakulam'],'delhi':['delhi','ncr','gurgaon','gurugram','noida']}
+    place=city.split(',')[0].strip().lower()
+    names=aliases.get(place,[place])
+    if not any(re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',txt,re.I) for n in names): return None,'location_missing'
+    buyer=re.compile(r'(?:looking for|seeking|need(?:ing)?|help (?:me|us)(?: with)? (?:find(?:ing)?|choos(?:e|ing))|recommend(?:ations)? (?:for|of)|suggest(?:ions)? (?:for|of))[^.!?\n]{0,100}(?:photograph|videograph)|(?:photograph|videograph)[^.!?\n]{0,65}(?:recommendations|needed|required)|(?:getting married|my wedding|our wedding)[^.!?\n]{0,140}(?:photograph|videograph)',re.I)
+    if not buyer.search(txt) and not BUYER.search(txt): return None,'buyer_intent_missing'
+    first_person=bool(re.search(r'\b(?:i|my|we|our|me|us)\b',excerpt,re.I))
+    if VENDOR.search(title) or (not social and VENDOR.search(excerpt) and not first_person): return None,'vendor_listing'
+    if PAST.search(title) or re.search(r'\b(?:already booked|already hired|found a photographer|no longer looking)\b',excerpt,re.I): return None,'closed_or_past'
+    # Match dates in event-related clauses, not dates in page metadata.
+    event_contexts=[p for p in re.split(r'[.!?\n]+',txt) if re.search(r'wedding|getting married|event|reception|ceremony|date|haldi|sangeet|marriage|nikah',p,re.I)]
+    event_text=' '.join(event_contexts)
+    all_dates=list(event_dates(event_text))
+    for m in re.finditer(r'\b('+MONTH_RX+r')\s+(\d{1,2})(?:st|nd|rd|th)?[,]?\s+(20\d{2})\b',event_text,re.I):
+        try:
+            d=date(int(m[3]),next(i for i,x in enumerate(MONTHS,1) if x.lower().startswith(m[1].lower())),int(m[2])); all_dates.append((d,d,m[0]))
+        except ValueError: pass
+    for m in re.finditer(r'\b(20\d{2})-(\d{2})-(\d{2})\b|\b(\d{1,2})/(\d{1,2})/(20\d{2})\b',event_text):
+        try:
+            d=date(int(m[1]),int(m[2]),int(m[3])) if m[1] else date(int(m[6]),int(m[5]),int(m[4]))
+            all_dates.append((d,d,m[0]))
+        except ValueError: pass
     candidates=[v for v in all_dates if v[1]>=today and v[0]<=end_date(today,months)]
-    if all_dates and not candidates: return None
+    if all_dates and not candidates: return None,'date_outside_window'
     candidates.sort(key=lambda v:(v[1]-v[0]).days)
-    host=u.hostname.lower()
-    if host.endswith('reddit.com') and '/comments/' not in u.path: return None
-    if host.endswith('facebook.com') and not re.search(r'/posts/|/permalink/|/groups/[^/]+/posts/',u.path): return None
-    if host.endswith('instagram.com') and not re.search(r'^/(p|reel)/',u.path): return None
-    clean=urlunsplit((u.scheme,u.netloc,u.path,'','')); key=hashlib.sha256(clean.encode()).hexdigest()[:24]
-    contact='Reply through original enquiry' if re.search(r'\b(?:please|kindly|feel free to)\s+(?:dm|message|contact|reply)|\b(?:dm|message|contact)\s+(?:me|us)\b',txt,re.I) else 'No contact invitation verified'
-    return {'id':key,'contact_status':contact,'filter_version':3,'title':title[:300],'url':clean,'source':u.hostname,'city':city,'event_date_hint':candidates[0][2] if candidates else 'Date not established','published':row.get('publishedDate') or None,'status':'Dated candidate' if candidates else 'Date verification required','requirement':'Photography / videography enquiry signal','checked_at':datetime.now(timezone.utc).isoformat(),'evidence':('Date hint, city and service-intent terms found in search excerpt.' if candidates else 'City and service-intent terms found; wedding date not established.')+' Open source to verify context, date and availability.'}
+    published=row.get('publishedDate') or None
+    stale=False
+    if published:
+        try: stale=date.fromisoformat(str(published)[:10])<today-timedelta(days=90)
+        except ValueError: published=None
+    # Only an explicit invitation in the supplied excerpt; never collect private handles.
+    prohibited=bool(re.search(r'no self.promotion|not allowed to self.promote|no vendor solicitation|no unsolicited|no vendors',txt,re.I))
+    invited=bool(re.search(r'\b(?:photographers?|videographers?|vendors?)\b[^.!?\n]{0,90}\b(?:welcome to|please|can)\s+(?:dm|message|send|contact|reply|share|pitch)|\b(?:please|kindly)\s+(?:dm|message|send)\s+(?:me|us)\b[^.!?\n]{0,90}\b(?:portfolio|quote|quotation|package|rates|pricing)',txt,re.I))
+    contact='No vendor solicitation indicated by source' if prohibited else 'Possible invitation — verify original enquiry and rules' if invited else 'Recommendation or enquiry only — contact permission not established'
+    # Preserve essential post query parameters; strip tracking only for canonical post URLs.
+    clean=urlunsplit((u.scheme,u.netloc,u.path.rstrip('/') or '/',u.query if not social else '',''))
+    key=hashlib.sha256(clean.encode()).hexdigest()[:24]
+    hint=candidates[0][2] if candidates else 'Date not established'
+    evidence='Indexed source suggests a photography request. Verify the original post, event date and whether still open.'
+    if stale: evidence+=' Publication appears older than 90 days.'
+    return {'id':key,'contact_status':contact,'filter_version':4,'title':title[:300],'url':clean,'source':host,'city':city,'event_date_hint':hint,'published':published,'status':'Dated candidate' if candidates else 'Date verification required','requirement':'Photography / videography enquiry signal','checked_at':datetime.now(timezone.utc).isoformat(),'evidence':evidence,'stale':stale,'contact_invited':False},'accepted'
+
+def classify(row,city,months,today=None):
+    return assess(row,city,months,today)[0]
 
 class SearchRequest(BaseModel):
     city:str=Field(min_length=2,max_length=100)
@@ -75,42 +117,60 @@ async def search(req):
     if not re.fullmatch(r"[\w\s,.'’()\-]+",req.city): raise HTTPException(400,'Invalid city')
     selected=list(dict.fromkeys(s for s in req.sources if s in SOURCES)); today=date.today(); end=end_date(today,req.months)
     place=req.city.split(',')[0].strip()
-    queries=[(s,f'{place} wedding looking for photographer {SOURCES[s]}') for s in selected if s!='matrimony']
-    if PROVIDER != 'exa' and 'reddit' in selected: queries.append(('reddit',f'site:reddit.com {place} wedding photography looking for photographer {end.year}'))
-    if PROVIDER != 'exa' and 'web' in selected: queries.append(('web',f'{place} wedding photographer required {end.year}'))
-    reports=[{'source':'matrimony','status':'not integrated: authorised vendor access required','hits':0,'results_examined':0}] if 'matrimony' in selected else []; found={}; sem=asyncio.Semaphore(2 if PROVIDER=='exa' else 1)
-    async with httpx.AsyncClient(timeout=25,follow_redirects=False) as client:
-        async def one(s,q):
-            async with sem:
+    alias={'bangalore':'Bangalore Bengaluru','bengaluru':'Bangalore Bengaluru','calicut':'Calicut Kozhikode','kozhikode':'Calicut Kozhikode','kochi':'Kochi Cochin','mumbai':'Mumbai Bombay'}.get(place.lower(),place)
+    wording={'web':f'{alias} wedding photographer needed looking for recommendations {end.year}',
+             'reddit':f'{alias} wedding photographer recommendations help finding photographer wedding {end.year}',
+             'instagram':f'{alias} wedding photographer required looking for wedding videographer',
+             'facebook':f'{alias} wedding photographer required looking for recommendations wedding',
+             'forums':f'{alias} wedding planning forum looking for wedding photographer recommendations'}
+    supported=[s for s in selected if s in wording]
+    reports=[{'source':s,'status':'not integrated: authorised vendor access required','hits':0,'results_examined':0} for s in selected if s not in wording]
+    found={}; sem=asyncio.Semaphore(2)
+    domains={'reddit':['reddit.com'],'instagram':['instagram.com'],'facebook':['facebook.com']}
+    async with httpx.AsyncClient(timeout=15,follow_redirects=False) as client:
+        async def exa(s,q):
+            payload={'query':q,'numResults':10,'type':'auto','contents':{'text':{'maxCharacters':7000},'highlights':True}}
+            if s in domains: payload['includeDomains']=domains[s]
+            # Missing publication metadata must not exclude otherwise relevant posts.
+            r=await client.post('https://api.exa.ai/search',headers={'x-api-key':EXA_KEY},json=payload)
+            r.raise_for_status()
+            return [{'title':x.get('title') or '', 'content':(x.get('text') or ' '.join(x.get('highlights') or []))[:7000],'url':x.get('url') or '', 'publishedDate':x.get('publishedDate')} for x in r.json().get('results',[])]
+        async def ddgs(s,q):
+            from ddgs import DDGS
+            raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=6).text(q,region='in-en',max_results=15,backend='auto')),timeout=12)
+            return [{'title':x.get('title') or '','content':x.get('body') or '','url':x.get('href') or ''} for x in raw]
+        async def one(s):
+            q=wording[s]; rows=[]; reasons=Counter(); attempts=[]; errors=[]; accepted={}
+            async def attempt(provider,fn):
+                attempts.append(provider)
                 try:
-                    if PROVIDER == 'exa':
-                        from datetime import timedelta
-                        domains={'reddit':['reddit.com'],'instagram':['instagram.com'],'facebook':['facebook.com'],'marketplaces':['wedmegood.com','weddingbazaar.com','weddingwire.in','venuelook.com']}
-                        payload={'query':f'Recent public request seeking a wedding photographer or videographer in {place} for an upcoming wedding before {end}. Customer enquiry, not vendor advertisement.', 'numResults':10,'startPublishedDate':(today-timedelta(days=90)).isoformat()+'T00:00:00Z','contents':{'highlights':True}}
-                        if s in domains: payload['includeDomains']=domains[s]
-                        r=await client.post('https://api.exa.ai/search',headers={'x-api-key':EXA_KEY},json=payload)
-                        r.raise_for_status(); data=r.json()
-                        rows=[{'title':x.get('title') or '', 'content':' '.join(x.get('highlights') or []) or (x.get('text') or '')[:5000],'url':x.get('url') or '', 'publishedDate':x.get('publishedDate')} for x in data.get('results',[])]
-                        print('Exa search:',s,len(rows),'results',flush=True)
-                    elif PROVIDER == 'ddgs':
-                        from ddgs import DDGS
-                        raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=8).text(q,region='in-en',max_results=20,backend='auto')),timeout=18)
-                        rows=[{'title':x.get('title',''),'content':x.get('body',''),'url':x.get('href','')} for x in raw]
-                        data={}
-                    else:
-                        r=await client.get(SEARCH+'/search',params={'q':q,'format':'json','language':'all'}); r.raise_for_status(); data=r.json(); rows=data.get('results',[])
-                    hits=0
-                    for row in rows:
-                        lead=classify(row,req.city,req.months,today)
-                        if lead:
-                            previous=found.get(lead['id'])
-                            if not previous or lead['status']=='Dated candidate': found[lead['id']]=lead
-                            hits+=1
-                    reports.append({'source':s,'status':'partial' if data.get('unresponsive_engines') else 'searched','hits':hits,'results_examined':len(rows)})
+                    batch=await fn()
+                    rows.extend(batch)
+                    for row in batch:
+                        lead,reason=assess(row,req.city,req.months,today)
+                        reasons[reason]+=1
+                        if lead: accepted[lead['id']]=lead
                 except Exception as exc:
-                    reports.append({'source':s,'status':'unavailable','detail':type(exc).__name__,'results_examined':0,'hits':0})
-                    print('Search provider failure:',s,type(exc).__name__,flush=True)
-        await asyncio.gather(*(one(s,q) for s,q in queries))
+                    errors.append(provider+': '+type(exc).__name__+((' HTTP '+str(exc.response.status_code)) if isinstance(exc,httpx.HTTPStatusError) else ''))
+            async with sem:
+                if PROVIDER=='exa':
+                    await attempt('Exa',lambda:exa(s,q))
+                    # One bounded alternative only for the two strongest discovery channels.
+                    if not accepted and s in ('web','reddit'):
+                        await attempt('DDGS fallback',lambda:ddgs(s,f'{q} {SOURCES[s]}'))
+                elif PROVIDER=='ddgs':
+                    await attempt('DDGS',lambda:ddgs(s,f'{q} {SOURCES[s]}'))
+                else:
+                    async def local():
+                        r=await client.get(SEARCH+'/search',params={'q':f'{q} {SOURCES[s]}','format':'json','language':'all'});r.raise_for_status()
+                        return r.json().get('results',[])
+                    await attempt('SearXNG',local)
+            for key,lead in accepted.items():
+                if key not in found or (found[key]['status']!='Dated candidate' and lead['status']=='Dated candidate'): found[key]=lead
+            report={'source':s,'status':'partial' if errors and rows else 'unavailable' if errors and not rows else 'searched' if rows else 'no indexed results','hits':len(accepted),'results_examined':len(rows),'detail':'; '.join(attempts+errors+[f'{k}: {v}' for k,v in reasons.items()])}
+            reports.append(report)
+            print('Radar diagnostic:',json.dumps(report),flush=True)
+        await asyncio.gather(*(one(s) for s in supported))
     with conn() as c:
         for item in found.values(): c.execute('INSERT INTO leads(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(item['id'],json.dumps(item)))
     return {'leads':sorted(found.values(),key=lambda x:x['status']!='Dated candidate'),'sources':reports,'window':{'from':str(today),'to':str(end)},'notice':'Search-index coverage only. No direct social or matrimonial database access. Results are candidates, not confirmed bookings.'}
@@ -130,7 +190,7 @@ async def scan_loop():
                 result=await search(SearchRequest(city=w['city'],months=w['months'],sources=json.loads(w['sources'])))
                 with conn() as c: seen={r[0] for r in c.execute('SELECT lead_id FROM seen WHERE watch_id=?',(w['id'],))}
                 new=[x for x in result['leads'] if x['id'] not in seen]
-                new=[x for x in new if x.get('status')=='Dated candidate' and x.get('contact_status')=='Reply through original enquiry']
+                new=[x for x in new if x.get('contact_invited') is True]
                 if new and await notify(f"{w['city']}: {len(new)} new enquiry candidates. Open Wedding Radar to review."):
                     with conn() as c: c.executemany('INSERT OR IGNORE INTO seen VALUES(?,?)',[(w['id'],x['id']) for x in new])
         except Exception as e: print('scan failed:',type(e).__name__,flush=True)
@@ -143,7 +203,7 @@ app=FastAPI(title='Wedding Radar',lifespan=lifespan)
 @app.middleware('http')
 async def protect_hosted(request: Request, call_next):
     if os.getenv('RENDER') or os.getenv('RADAR_REQUIRE_AUTH'):
-        if request.url.path == '/api/health': return JSONResponse({'ok':True,'configured':bool(os.getenv('RADAR_PASSWORD')),'search_provider':PROVIDER,'notifications_configured':bool(NTFY)})
+        if request.url.path == '/api/health': return JSONResponse({'ok':True,'configured':bool(os.getenv('RADAR_PASSWORD')),'search_provider':PROVIDER,'version':'0.5','notifications_configured':bool(NTFY)})
         password=os.getenv('RADAR_PASSWORD','')
         if not password: return JSONResponse({'detail':'Owner must configure RADAR_PASSWORD in Render environment settings.'},status_code=503)
         expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
@@ -153,7 +213,7 @@ async def protect_hosted(request: Request, call_next):
 async def api_search(req:SearchRequest): return await search(req)
 @app.get('/api/leads')
 def leads():
-    with conn() as c: return [dict(json.loads(r['payload']),note=r['note'],review_status=r['status']) for r in c.execute('SELECT * FROM leads ORDER BY rowid DESC') if json.loads(r['payload']).get('filter_version')==3]
+    with conn() as c: return [dict(json.loads(r['payload']),note=r['note'],review_status=r['status']) for r in c.execute('SELECT * FROM leads ORDER BY rowid DESC') if json.loads(r['payload']).get('filter_version')==4]
 @app.patch('/api/leads/{key}')
 def update(key:str,req:Update):
     with conn() as c:
