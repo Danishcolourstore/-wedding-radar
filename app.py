@@ -3,7 +3,9 @@ from datetime import date, datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 from contextlib import asynccontextmanager
 import httpx
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
+import secrets, base64
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from pathlib import Path
@@ -104,6 +106,15 @@ async def scan_loop():
 async def lifespan(app):
     init(); task=asyncio.create_task(scan_loop()); yield; task.cancel()
 app=FastAPI(title='Wedding Radar',lifespan=lifespan)
+@app.middleware('http')
+async def protect_hosted(request: Request, call_next):
+    if os.getenv('RENDER') or os.getenv('RADAR_REQUIRE_AUTH'):
+        if request.url.path == '/api/health': return JSONResponse({'ok':True,'configured':bool(os.getenv('RADAR_PASSWORD'))})
+        password=os.getenv('RADAR_PASSWORD','')
+        if not password: return JSONResponse({'detail':'Owner must configure RADAR_PASSWORD in Render environment settings.'},status_code=503)
+        expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
+        if not secrets.compare_digest(request.headers.get('authorization',''),expected): return JSONResponse({'detail':'Sign in required'},status_code=401,headers={'WWW-Authenticate':'Basic realm="Wedding Radar"'})
+    return await call_next(request)
 @app.post('/api/search')
 async def api_search(req:SearchRequest): return await search(req)
 @app.get('/api/leads')
