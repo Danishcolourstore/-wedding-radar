@@ -12,6 +12,7 @@ from pathlib import Path
 BASE=Path(__file__).parent
 DB=os.getenv('RADAR_DB',str(BASE/'radar.sqlite3'))
 SEARCH=os.getenv('SEARXNG_URL','http://localhost:8080').rstrip('/')
+PROVIDER=os.getenv('RADAR_SEARCH_PROVIDER','ddgs' if os.getenv('RENDER') else 'searxng')
 NTFY=os.getenv('NTFY_URL','').rstrip('/')
 INTERVAL=max(900,int(os.getenv('SCAN_INTERVAL_SECONDS','86400')))
 MONTHS='January February March April May June July August September October November December'.split()
@@ -70,7 +71,13 @@ async def search(req):
         async def one(s,q):
             async with sem:
                 try:
-                    r=await client.get(SEARCH+'/search',params={'q':q,'format':'json','language':'all'}); r.raise_for_status(); data=r.json(); rows=data.get('results',[])
+                    if PROVIDER == 'ddgs':
+                        from ddgs import DDGS
+                        raw=await asyncio.wait_for(asyncio.to_thread(lambda: DDGS(timeout=10).text(q,region='wt-wt',max_results=15,backend='auto')),timeout=25)
+                        rows=[{'title':x.get('title',''),'content':x.get('body',''),'url':x.get('href','')} for x in raw]
+                        data={}
+                    else:
+                        r=await client.get(SEARCH+'/search',params={'q':q,'format':'json','language':'all'}); r.raise_for_status(); data=r.json(); rows=data.get('results',[])
                     hits=0
                     for row in rows:
                         lead=classify(row,req.city,req.months,today)
@@ -109,7 +116,7 @@ app=FastAPI(title='Wedding Radar',lifespan=lifespan)
 @app.middleware('http')
 async def protect_hosted(request: Request, call_next):
     if os.getenv('RENDER') or os.getenv('RADAR_REQUIRE_AUTH'):
-        if request.url.path == '/api/health': return JSONResponse({'ok':True,'configured':bool(os.getenv('RADAR_PASSWORD'))})
+        if request.url.path == '/api/health': return JSONResponse({'ok':True,'configured':bool(os.getenv('RADAR_PASSWORD')),'search_provider':PROVIDER,'notifications_configured':bool(NTFY)})
         password=os.getenv('RADAR_PASSWORD','')
         if not password: return JSONResponse({'detail':'Owner must configure RADAR_PASSWORD in Render environment settings.'},status_code=503)
         expected='Basic '+base64.b64encode(('radar:'+password).encode()).decode()
