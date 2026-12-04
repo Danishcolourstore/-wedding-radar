@@ -65,9 +65,9 @@ def assess(row,city,months,today=None):
     names=aliases.get(place,[place])
     if not any(re.search(r'(?<!\w)'+re.escape(n)+r'(?!\w)',txt,re.I) for n in names): return None,'location_missing'
     buyer=re.compile(r'(?:looking for|seeking|need(?:ing)?|help (?:me|us)(?: with)? (?:find(?:ing)?|choos(?:e|ing))|recommend(?:ations)? (?:for|of)|suggest(?:ions)? (?:for|of))[^.!?\n]{0,100}(?:photograph|videograph)|(?:photograph|videograph)[^.!?\n]{0,65}(?:recommendations|needed|required)|(?:getting married|my wedding|our wedding)[^.!?\n]{0,140}(?:photograph|videograph)',re.I)
-    if not buyer.search(txt) and not BUYER.search(txt): return None,'buyer_intent_missing'
     first_person=bool(re.search(r'\b(?:i|my|we|our|me|us)\b',excerpt,re.I))
     if VENDOR.search(title) or (not social and VENDOR.search(excerpt) and not first_person): return None,'vendor_listing'
+    if not buyer.search(txt) and not BUYER.search(txt): return None,'buyer_intent_missing'
     if PAST.search(title) or re.search(r'\b(?:already booked|already hired|found a photographer|no longer looking)\b',excerpt,re.I): return None,'closed_or_past'
     # Match dates in event-related clauses, not dates in page metadata.
     event_contexts=[p for p in re.split(r'[.!?\n]+',txt) if re.search(r'wedding|getting married|event|reception|ceremony|date|haldi|sangeet|marriage|nikah',p,re.I)]
