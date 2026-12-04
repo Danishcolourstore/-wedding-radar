@@ -1,7 +1,7 @@
 import os, re, sqlite3, asyncio, calendar, hashlib, json
 from datetime import date, datetime, timezone, timedelta
 from collections import Counter
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
 from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -95,7 +95,8 @@ def assess(row,city,months,today=None):
     invited=bool(re.search(r'\b(?:photographers?|videographers?|vendors?)\b[^.!?\n]{0,90}\b(?:welcome to|please|can)\s+(?:dm|message|send|contact|reply|share|pitch)|\b(?:please|kindly)\s+(?:dm|message|send)\s+(?:me|us)\b[^.!?\n]{0,90}\b(?:portfolio|quote|quotation|package|rates|pricing)',txt,re.I))
     contact='No vendor solicitation indicated by source' if prohibited else 'Possible invitation — verify original enquiry and rules' if invited else 'Recommendation or enquiry only — contact permission not established'
     # Preserve essential post query parameters; strip tracking only for canonical post URLs.
-    clean=urlunsplit((u.scheme,u.netloc,u.path.rstrip('/') or '/',u.query if not social else '',''))
+    query=urlencode([(k,v) for k,v in parse_qsl(u.query,keep_blank_values=True) if not k.lower().startswith('utm_') and k.lower() not in ('tracking','ref','fbclid','gclid')])
+    clean=urlunsplit((u.scheme,u.netloc,u.path.rstrip('/') or '/',query if not social else '',''))
     key=hashlib.sha256(clean.encode()).hexdigest()[:24]
     hint=candidates[0][2] if candidates else 'Date not established'
     evidence='Indexed source suggests a photography request. Verify the original post, event date and whether still open.'
