@@ -114,7 +114,7 @@ class Update(BaseModel):
     note:str=Field(default='',max_length=2000)
     status:str=Field(default='saved',pattern='^(new|saved|dismissed|reviewed)$')
 
-async def search(req):
+async def search(req, persist=True):
     if not re.fullmatch(r"[\w\s,.'’()\-]+",req.city): raise HTTPException(400,'Invalid city')
     selected=list(dict.fromkeys(s for s in req.sources if s in SOURCES)); today=date.today(); end=end_date(today,req.months)
     place=req.city.split(',')[0].strip()
@@ -172,8 +172,9 @@ async def search(req):
             reports.append(report)
             print('Radar diagnostic:',json.dumps(report),flush=True)
         await asyncio.gather(*(one(s) for s in supported))
-    with conn() as c:
-        for item in found.values(): c.execute('INSERT INTO leads(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(item['id'],json.dumps(item)))
+    if persist:
+        with conn() as c:
+            for item in found.values(): c.execute('INSERT INTO leads(id,payload) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload',(item['id'],json.dumps(item)))
     return {'leads':sorted(found.values(),key=lambda x:x['status']!='Dated candidate'),'sources':reports,'window':{'from':str(today),'to':str(end)},'notice':'Search-index coverage only. No direct social or matrimonial database access. Results are candidates, not confirmed bookings.'}
 
 async def notify(msg):
@@ -197,9 +198,26 @@ async def scan_loop():
         except Exception as e: print('scan failed:',type(e).__name__,flush=True)
         await asyncio.sleep(INTERVAL)
 
+async def deployment_probe():
+    # Owner-requested, bounded live smoke test; expires and never persists search results.
+    expiry=os.getenv('RADAR_PROBE_UNTIL','')
+    if not expiry or PROVIDER!='exa': return
+    try:
+        if datetime.now(timezone.utc)>=datetime.fromisoformat(expiry.replace('Z','+00:00')): return
+        marker=Path('/tmp/radar-v05-probe-'+re.sub(r'[^0-9]','',expiry))
+        try:
+            with marker.open('x'): pass
+        except FileExistsError: return
+        result=await search(SearchRequest(city='Bangalore',months=6,sources=['web','reddit']),persist=False)
+        print('Radar live smoke:',json.dumps({'candidate_count':len(result['leads']),'dated_count':sum(x['status']=='Dated candidate' for x in result['leads']),'sources':result['sources']}),flush=True)
+    except Exception as e:
+        print('Radar live smoke failed:',type(e).__name__,flush=True)
+
 @asynccontextmanager
 async def lifespan(app):
-    init(); task=asyncio.create_task(scan_loop()); yield; task.cancel()
+    init(); task=asyncio.create_task(scan_loop()); probe=asyncio.create_task(deployment_probe())
+    try: yield
+    finally: task.cancel(); probe.cancel()
 app=FastAPI(title='Wedding Radar',lifespan=lifespan)
 @app.middleware('http')
 async def protect_hosted(request: Request, call_next):
