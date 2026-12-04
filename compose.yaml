@@ -1,0 +1,14 @@
+services:
+  radar:
+    build: .
+    ports: ['127.0.0.1:8000:8000']
+    environment:
+      SEARXNG_URL: http://searxng:8080
+      NTFY_URL: ${NTFY_URL:-}
+    volumes: ['radar-data:/data']
+    depends_on: [searxng]
+  searxng:
+    image: searxng/searxng:latest
+    volumes: ['./searxng/settings.yml:/etc/searxng/settings.yml:ro']
+volumes:
+  radar-data:
